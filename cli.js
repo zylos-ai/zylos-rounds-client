@@ -24,7 +24,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { pathToFileURL } from 'node:url';
 
-export const CLIENT_VERSION = '0.35.0';
+export const CLIENT_VERSION = '0.36.0';
 
 const HELP = `rounds CLI v${CLIENT_VERSION} — manage the Rounds app via its admin API
 
@@ -74,6 +74,11 @@ Communication tasks (沟通任务)
                    [--cadence ... --dow ... --every N] [brief]
   task links <id>                     per-member conversation links for a task
   task cycles <id>                    cycle keys a task has data/digests for
+  task submit <id> --member <id> [--cycle KEY] [--source api|agent-relay] [--no-overwrite]
+                                      direct-submit a member summary; the CONTENT IS READ FROM
+                                      STDIN (never from argv): plain text = custom-task summary,
+                                      or a JSON object = full API body ({summary,highlights} /
+                                      {yesterday,today,blockers,topics}, optional source, note)
   task reset-link <taskId> <memberId> rotate one member's link for a task (old link dies)
   task add-member <taskId> <memberId> add a member to an existing task (mints their link; idempotent)
   task remove-member <taskId> <memberId>  remove a member from a task (link dies; records kept)
@@ -107,6 +112,11 @@ Providers (v0.8)
 
 All output is JSON. Long text is best piped via stdin:
   cat notes.md | cli.js member set-context 3
+
+Task submissions use a quoted stdin heredoc (the closing EOF is shell syntax):
+cat <<'EOF' | node cli.js task submit 4 --member 12
+Multi-line summary content
+EOF
 `;
 
 function fail(msg) {
@@ -118,11 +128,15 @@ function fail(msg) {
 export function parseArgs(argv) {
   const flags = {};
   const rest = [];
+  const booleanFlags = new Set(['help', 'version', 'join-daily', 'clear-api-key', 'no-overwrite']);
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith('--')) {
-      flags[a.slice(2)] = argv[i + 1] ?? '';
-      i++;
+      const name = a.slice(2);
+      const value = booleanFlags.has(name) ? '' : (argv[i + 1] ?? '');
+      if (!booleanFlags.has(name)) i++;
+      if (flags[name] === undefined) flags[name] = value;
+      else flags[name] = Array.isArray(flags[name]) ? [...flags[name], value] : [flags[name], value];
     } else {
       rest.push(a);
     }
@@ -194,7 +208,7 @@ async function call(target, method, apiPath, body) {
 
 const BRAIN_KEYS = { 'team-background': 'team_background', 'probing-guidance': 'probing_guidance', 'profile-instruction': 'profile_instruction' };
 
-async function run(target, cmd, sub, args, flags) {
+export async function run(target, cmd, sub, args, flags, io = { readStdin }) {
   const get = p => call(target, 'GET', p);
   const put = (p, b) => call(target, 'PUT', p, b);
   const post = (p, b) => call(target, 'POST', p, b);
@@ -339,7 +353,41 @@ async function run(target, cmd, sub, args, flags) {
     }
     case 'task cycles': {
       const t = await get(`/api/tasks/${id(args[0])}`);
-      return { id: t.id, title: t.title, current_cycle_key: t.current_cycle_key ?? t.cycle_key, cycles: t.cycles || [] };
+      return {
+        id: t.id, title: t.title, current_cycle_key: t.current_cycle_key ?? t.cycle_key,
+        cycles: t.cycles || [], cycle_sources: t.cycle_sources || [],
+      };
+    }
+    case 'task submit': {
+      // Content travels on stdin only: argv is for routing/switches, never for
+      // the submission text — no quoting, length or shell-expansion traps.
+      // Plain text = custom-task summary; a JSON object = the full API request
+      // body for either task type.
+      const taskId = id(args[0]);
+      if (flags.member === undefined) {
+        throw new Error("usage: cat <<'EOF' | node cli.js task submit <taskId> --member <memberId> [--cycle KEY] [--source api|agent-relay] [--no-overwrite]");
+      }
+      for (const name of ['summary', 'highlights', 'yesterday', 'today', 'blockers', 'topics', 'note']) {
+        if (flags[name] !== undefined) throw new Error(`--${name} is not accepted: pipe the submission via stdin (plain text or a JSON object)`);
+      }
+      const memberId = id(flags.member);
+      const raw = io.readStdin().trim();
+      if (!raw) throw new Error("task submit reads the submission from stdin; nothing was piped (use a quoted heredoc such as cat <<'EOF' | node cli.js task submit ...)");
+      const task = await get(`/api/tasks/${taskId}`);
+      const cycleKey = flags.cycle || task.current_cycle_key || task.cycle_key;
+      if (!cycleKey) throw new Error('task has no current cycle; pass --cycle KEY');
+      let body;
+      if (raw.startsWith('{')) {
+        try { body = JSON.parse(raw); } catch (e) { throw new Error(`stdin starts with "{" but is not valid JSON: ${e.message}`); }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('stdin JSON must be an object');
+      } else if (task.is_builtin) {
+        throw new Error('built-in daily task needs a JSON object on stdin: {"yesterday":[..],"today":[..],"blockers":[..],"topics":[..]}');
+      } else {
+        body = { summary: raw, highlights: [] };
+      }
+      if (flags.source !== undefined) body.source = flags.source;
+      const query = flags['no-overwrite'] !== undefined ? '?ifAbsent=1' : '';
+      return post(`/api/tasks/${taskId}/cycles/${encodeURIComponent(cycleKey)}/members/${memberId}/submission${query}`, body);
     }
     case 'task reset-link': {
       if (args.length < 2) fail('usage: task reset-link <taskId> <memberId>');

@@ -9,7 +9,7 @@ description: >-
   terminal) — no zylos installation and no server-side access required.
   Use when asked about rounds, 日报, standup, 汇报, digests, member links,
   画像, or when managing a remote Rounds deployment.
-version: 0.35.0
+version: 0.36.0
 type: capability
 
 lifecycle:
@@ -66,6 +66,50 @@ node cli.js brain get            # team background / probing / profile rules
 node cli.js knowledge search "release process"
 node cli.js settings get         # model / voice / language / providers
 ```
+
+## Member conversation links
+
+Treat a member conversation link as a scoped credential, not as a permanent
+member profile URL:
+
+- Every link belongs to exactly one task and one member. Never reuse a link for
+  another task or member, and never construct one from IDs.
+- For a recurring task (daily, weekly, or interval), the link is scoped to one
+  cycle: `task × member × cycle`. Each new cycle gets a new current link. Use
+  `task links <taskId>`, `task show <taskId>`, or `member list` to fetch the
+  current value; do not cache or describe an old link as long-lived.
+- A fresh open of an old-cycle recurring link returns HTTP 410 (expired). An
+  already established text stream may continue across the cycle boundary, but
+  a reload or new open must use the new current-cycle link.
+- A one-shot task uses its single fixed pseudo-cycle, so its link does not
+  rotate automatically by date. It remains usable only while the task is open,
+  the member is active, and the member stays on that task's roster.
+- `task reset-link <taskId> <memberId>` rotates the current link immediately;
+  the old value stops working. Removing the member from the task, deactivating
+  the member, or closing the task also prevents new opens.
+
+Member links grant access to that member's interview room. Treat them as
+sensitive and share each one only with its intended member.
+
+For direct submissions, agents must use the fixed, quoted stdin heredoc shown
+below. Keep routing options on the command line, put only submission content
+between the wrapper lines, and never pass that content as CLI arguments:
+
+```bash
+# Custom task: the heredoc body is the summary, including multiple lines.
+cat <<'EOF' | node cli.js task submit 4 --member 12
+Finished the API integration.
+Next: run the release checklist.
+EOF
+
+# Built-in daily task: the heredoc body is the full JSON submission.
+cat <<'EOF' | node cli.js task submit 1 --member 12
+{"yesterday":["Finished review"],"today":["Ship"],"blockers":[],"topics":[]}
+EOF
+```
+
+Only the submission body belongs between the two wrapper lines. The closing
+`EOF` is shell syntax and is not part of the submitted content.
 
 **Follow-up convention (all agents must follow).** A follow-up (补充/跟进) records
 new info or progress on a task, carried into its next cycle. **Always run
